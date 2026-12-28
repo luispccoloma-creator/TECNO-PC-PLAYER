@@ -2,22 +2,38 @@ package com.tecnopc.media
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
+import android.content.pm.PackageInstaller
+import android.provider.Settings
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.*
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.util.LruCache
+import android.util.Size
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.*
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
+import kotlin.concurrent.thread
+import org.json.JSONObject
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
@@ -26,7 +42,7 @@ import org.videolan.libvlc.util.VLCVideoLayout
 class MainActivity : Activity() {
     private lateinit var vlc: LibVLC
     private lateinit var player: MediaPlayer
-    private lateinit var list: LinearLayout
+    private lateinit var list: ListView
     private lateinit var title: TextView
     private lateinit var play: Button
     private lateinit var musicTab: Button
@@ -40,6 +56,31 @@ class MainActivity : Activity() {
     private var current: Pair<String, Uri>? = null
     private var currentIsVideo = false
     private var file: ParcelFileDescriptor? = null
+
+    // Caratulas: se cargan en segundo plano y se guardan en memoria
+    private val pool = Executors.newFixedThreadPool(3)
+    private val covers = object : LruCache<String, Bitmap>(16 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap) = value.byteCount / 1024
+    }
+    private val noCover = mutableSetOf<String>()
+
+    private var updating = false
+    private val installAction = "com.tecnopc.media.INSTALL"
+
+    // Respuesta de Android mientras instala la actualizacion
+    private val installReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -999)) {
+                PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                    @Suppress("DEPRECATION")
+                    val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                    if (confirm != null) startActivity(confirm)
+                }
+                PackageInstaller.STATUS_SUCCESS -> toast("Actualización instalada")
+                else -> toast("No se instaló la actualización")
+            }
+        }
+    }
 
     private val green = Color.rgb(57, 255, 75)
     private val dark = Color.rgb(15, 35, 23)
@@ -78,10 +119,21 @@ class MainActivity : Activity() {
         video.visibility = View.GONE
         root.addView(video, LinearLayout.LayoutParams(-1, dp(230)))
 
-        list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val scroll = ScrollView(this)
-        scroll.addView(list)
-        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        list = ListView(this).apply {
+            divider = null
+            cacheColorHint = Color.TRANSPARENT
+            adapter = MediaAdapter()
+            setOnItemClickListener { _, _, position, _ ->
+                index = position
+                start(entries[position], showingVideos)
+            }
+        }
+        val empty = label("No hay archivos para mostrar.\nRevisa los permisos de la app.", 15f)
+        val holder = FrameLayout(this)
+        holder.addView(list, FrameLayout.LayoutParams(-1, -1))
+        holder.addView(empty, FrameLayout.LayoutParams(-1, -2))
+        list.emptyView = empty
+        root.addView(holder, LinearLayout.LayoutParams(-1, 0, 1f))
 
         title = label("Selecciona una canción o vídeo", 15f).apply {
             maxLines = 2
@@ -98,10 +150,7 @@ class MainActivity : Activity() {
         val extra = LinearLayout(this)
         root.addView(extra)
         button(extra, "📂 Abrir archivo") { openFile() }
-        button(extra, "↻ Actualizar") {
-            startActivity(Intent(Intent.ACTION_VIEW,
-                Uri.parse("https://github.com/luispccoloma-creator/TECNO-PC-PLAYER/releases/latest")))
-        }
+        button(extra, "↻ Actualizar") { checkUpdate(true) }
 
         // Pestanas en la parte de abajo
         val tabs = LinearLayout(this)
@@ -130,6 +179,88 @@ class MainActivity : Activity() {
 
         load(false)
         requestMedia()
+
+        val filter = IntentFilter(installAction)
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(installReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(installReceiver, filter)
+        }
+        // Al abrir la app avisa solo si hay una version nueva
+        checkUpdate(false)
+    }
+
+    private fun buildNumber(version: String) = version.substringAfterLast('.').toIntOrNull() ?: 0
+
+    private fun checkUpdate(manual: Boolean) {
+        if (manual) toast("Buscando actualizaciones...")
+        thread {
+            try {
+                val link = URL("https://api.github.com/repos/luispccoloma-creator/TECNO-PC-PLAYER/releases/latest")
+                val connection = link.openConnection() as HttpURLConnection
+                connection.connectTimeout = 15000
+                connection.readTimeout = 15000
+                val json = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+                val latest = json.getString("tag_name").removePrefix("v")
+                val apk = json.getJSONArray("assets").getJSONObject(0).getString("browser_download_url")
+                @Suppress("DEPRECATION")
+                val installed = packageManager.getPackageInfo(packageName, 0).versionName ?: "0"
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (buildNumber(latest) > buildNumber(installed)) {
+                        AlertDialog.Builder(this)
+                            .setTitle("Hay una actualización")
+                            .setMessage("Versión nueva: $latest\nTu versión: $installed")
+                            .setPositiveButton("Actualizar") { _, _ -> downloadAndInstall(apk) }
+                            .setNegativeButton("Más tarde", null)
+                            .show()
+                    } else if (manual) {
+                        toast("Ya tienes la última versión ($installed)")
+                    }
+                }
+            } catch (e: Exception) {
+                if (manual) runOnUiThread { toast("No se pudo buscar. Revisa tu Internet.") }
+            }
+        }
+    }
+
+    private fun downloadAndInstall(apk: String) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            toast("Activa el permiso y vuelve a tocar Actualizar")
+            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName")))
+            return
+        }
+        if (updating) return
+        updating = true
+        toast("Descargando actualización...")
+        thread {
+            try {
+                val installer = packageManager.packageInstaller
+                val id = installer.createSession(
+                    PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL))
+                installer.openSession(id).use { session ->
+                    val connection = URL(apk).openConnection() as HttpURLConnection
+                    connection.connectTimeout = 15000
+                    connection.readTimeout = 30000
+                    connection.inputStream.use { input ->
+                        session.openWrite("update.apk", 0, -1).use { output ->
+                            input.copyTo(output)
+                            session.fsync(output)
+                        }
+                    }
+                    var flags = PendingIntent.FLAG_UPDATE_CURRENT
+                    if (Build.VERSION.SDK_INT >= 31) flags = flags or PendingIntent.FLAG_MUTABLE
+                    val result = PendingIntent.getBroadcast(this, id,
+                        Intent(installAction).setPackage(packageName), flags)
+                    session.commit(result.intentSender)
+                }
+            } catch (e: Exception) {
+                runOnUiThread { toast("Falló la descarga. Inténtalo otra vez.") }
+            } finally {
+                updating = false
+            }
+        }
     }
 
     private fun label(s: String, size: Float) = TextView(this).apply {
@@ -183,7 +314,6 @@ class MainActivity : Activity() {
         musicTab.background = box(if (videos) dark else Color.rgb(25, 95, 40))
         videoTab.background = box(if (videos) Color.rgb(25, 95, 40) else dark)
         entries.clear()
-        list.removeAllViews()
         index = -1
 
         val base = if (videos) MediaStore.Video.Media.EXTERNAL_CONTENT_URI
@@ -201,20 +331,80 @@ class MainActivity : Activity() {
             toast("Concede permiso para acceder a tus archivos")
         }
 
-        if (entries.isEmpty()) {
-            list.addView(label("No hay archivos para mostrar.\nRevisa los permisos de la app.", 15f))
-        }
-        entries.forEachIndexed { i, e ->
-            val row = TextView(this).apply {
-                text = (if (videos) "🎬  " else "♫  ") + e.first
-                setTextColor(Color.WHITE)
-                textSize = 15f
-                setPadding(dp(12), dp(14), dp(12), dp(14))
-                setOnClickListener { index = i; start(e, videos) }
-            }
-            list.addView(row)
-        }
+        (list.adapter as BaseAdapter).notifyDataSetChanged()
         index = entries.indexOfFirst { it.second == current?.second }
+    }
+
+    // Cada fila: caratula a la izquierda y nombre a la derecha
+    private inner class MediaAdapter : BaseAdapter() {
+        override fun getCount() = entries.size
+        override fun getItem(position: Int): Any = entries[position]
+        override fun getItemId(position: Int) = position.toLong()
+
+        override fun getView(position: Int, old: View?, parent: ViewGroup): View {
+            val row = old as? LinearLayout ?: LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(4), dp(6), dp(4), dp(6))
+                addView(ImageView(context).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                }, LinearLayout.LayoutParams(dp(84), dp(60)).apply { rightMargin = dp(12) })
+                addView(TextView(context).apply {
+                    setTextColor(Color.WHITE)
+                    textSize = 15f
+                    maxLines = 2
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+            }
+            val item = entries[position]
+            (row.getChildAt(1) as TextView).text = item.first
+            showCover(row.getChildAt(0) as ImageView, item.second)
+            return row
+        }
+    }
+
+    private fun showCover(image: ImageView, uri: Uri) {
+        val key = uri.toString()
+        image.tag = key
+        val saved = covers.get(key)
+        if (saved != null) {
+            image.setImageBitmap(saved)
+            return
+        }
+        // Imagen de reserva si el archivo no tiene caratula
+        image.setImageResource(R.mipmap.ic_launcher)
+        if (key in noCover) return
+        pool.execute {
+            // Si la fila ya muestra otro archivo, no hace falta cargar este
+            if (image.tag != key) return@execute
+            val bitmap = readCover(uri)
+            runOnUiThread {
+                if (bitmap == null) {
+                    noCover.add(key)
+                } else {
+                    covers.put(key, bitmap)
+                    if (image.tag == key) image.setImageBitmap(bitmap)
+                }
+            }
+        }
+    }
+
+    private fun readCover(uri: Uri): Bitmap? {
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                return contentResolver.loadThumbnail(uri, Size(320, 240), null)
+            }
+            val reader = MediaMetadataRetriever()
+            try {
+                reader.setDataSource(this, uri)
+                val art = reader.embeddedPicture
+                val full = if (art != null) BitmapFactory.decodeByteArray(art, 0, art.size)
+                else reader.frameAtTime
+                return full?.let { Bitmap.createScaledBitmap(it, 320, 240, true) }
+            } finally {
+                reader.release()
+            }
+        } catch (e: Exception) {
+            return null
+        }
     }
 
     private fun start(item: Pair<String, Uri>, isVideo: Boolean) {
@@ -285,6 +475,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        unregisterReceiver(installReceiver)
+        pool.shutdownNow()
         player.setEventListener(null)
         player.stop()
         if (attached) player.detachViews()
