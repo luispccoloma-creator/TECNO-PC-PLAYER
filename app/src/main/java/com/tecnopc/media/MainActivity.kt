@@ -3,6 +3,14 @@ package com.tecnopc.media
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.media.MediaMetadata
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.os.IBinder
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -38,6 +46,22 @@ import org.json.JSONObject
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
+
+// Mantiene la musica sonando cuando se minimiza la app
+class PlayerService : Service() {
+    companion object { var notification: Notification? = null }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val shown = notification
+        if (shown == null) stopSelf()
+        else if (Build.VERSION.SDK_INT >= 29)
+            startForeground(1, shown, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        else startForeground(1, shown)
+        return START_NOT_STICKY
+    }
+}
 
 class MainActivity : Activity() {
     private lateinit var vlc: LibVLC
@@ -139,6 +163,109 @@ class MainActivity : Activity() {
         }
     }
 
+    private lateinit var session: MediaSession
+    private var serviceStarted = false
+    private var notificationArt: Bitmap? = null
+    private val controlAction = "com.tecnopc.media.CONTROL"
+
+    // Botones de la notificacion (Android 12 o anterior)
+    private val controlReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.getIntExtra("what", 0)) {
+                1 -> move(-1)
+                2 -> togglePlay()
+                3 -> move(1)
+            }
+        }
+    }
+
+    private fun createSession() {
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel("player", "Reproductor", NotificationManager.IMPORTANCE_LOW))
+        session = MediaSession(this, "TecnoPC")
+        session.setCallback(object : MediaSession.Callback() {
+            override fun onPlay() { if (!player.isPlaying) togglePlay() }
+            override fun onPause() { player.pause() }
+            override fun onSkipToNext() { move(1) }
+            override fun onSkipToPrevious() { move(-1) }
+            override fun onSeekTo(pos: Long) {
+                player.time = pos
+                updateNotification(player.isPlaying, pos)
+            }
+        })
+        session.isActive = true
+        val filter = IntentFilter(controlAction)
+        if (Build.VERSION.SDK_INT >= 33)
+            registerReceiver(controlReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        else registerReceiver(controlReceiver, filter)
+    }
+
+    private fun control(what: Int, icon: Int, name: String): Notification.Action {
+        val intent = PendingIntent.getBroadcast(this, what,
+            Intent(controlAction).setPackage(packageName).putExtra("what", what),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        @Suppress("DEPRECATION")
+        return Notification.Action.Builder(icon, name, intent).build()
+    }
+
+    private fun updateNotification(playing: Boolean, position: Long = player.time) {
+        val item = current ?: return
+        if (currentIsVideo) return
+        // La duracion es la que dibuja la barra para adelantar
+        session.setMetadata(MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_TITLE, clean(item.first))
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, "TecnoPC Media")
+            .putLong(MediaMetadata.METADATA_KEY_DURATION, maxOf(0L, player.length))
+            .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, notificationArt)
+            .build())
+        session.setPlaybackState(PlaybackState.Builder()
+            .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+                PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SEEK_TO or
+                PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SKIP_TO_PREVIOUS)
+            .setState(if (playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
+                maxOf(0L, position), if (playing) 1f else 0f)
+            .build())
+
+        val open = PendingIntent.getActivity(this, 0,
+            Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+            PendingIntent.FLAG_IMMUTABLE)
+        val notification = Notification.Builder(this, "player")
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle(clean(item.first))
+            .setContentText("TecnoPC Media")
+            .setLargeIcon(notificationArt)
+            .setContentIntent(open)
+            .setOnlyAlertOnce(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .addAction(control(1, android.R.drawable.ic_media_previous, "Anterior"))
+            .addAction(control(2, if (playing) android.R.drawable.ic_media_pause
+                else android.R.drawable.ic_media_play, "Play"))
+            .addAction(control(3, android.R.drawable.ic_media_next, "Siguiente"))
+            .setStyle(Notification.MediaStyle()
+                .setMediaSession(session.sessionToken)
+                .setShowActionsInCompactView(0, 1, 2))
+            .build()
+
+        PlayerService.notification = notification
+        try {
+            if (!serviceStarted) {
+                startForegroundService(Intent(this, PlayerService::class.java))
+                serviceStarted = true
+            } else {
+                getSystemService(NotificationManager::class.java).notify(1, notification)
+            }
+        } catch (e: Exception) {
+            serviceStarted = false
+        }
+    }
+
+    private fun removeNotification() {
+        stopService(Intent(this, PlayerService::class.java))
+        getSystemService(NotificationManager::class.java).cancel(1)
+        serviceStarted = false
+    }
+
     private val green = Color.rgb(57, 255, 75)
     private val dark = Color.rgb(15, 35, 23)
 
@@ -152,6 +279,7 @@ class MainActivity : Activity() {
 
         vlc = LibVLC(this)
         player = MediaPlayer(vlc)
+        createSession()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -336,9 +464,16 @@ class MainActivity : Activity() {
             val type = e.type
             runOnUiThread {
                 when (type) {
-                    MediaPlayer.Event.Playing -> if (!currentIsVideo) showPlaying(true)
-                    MediaPlayer.Event.Paused, MediaPlayer.Event.Stopped ->
-                        if (!currentIsVideo) showPlaying(false)
+                    MediaPlayer.Event.Playing -> if (!currentIsVideo) {
+                        showPlaying(true)
+                        updateNotification(true)
+                    }
+                    MediaPlayer.Event.Paused -> if (!currentIsVideo) {
+                        showPlaying(false)
+                        updateNotification(false)
+                    }
+                    MediaPlayer.Event.Stopped -> if (!currentIsVideo) showPlaying(false)
+                    MediaPlayer.Event.LengthChanged -> updateNotification(player.isPlaying)
                     MediaPlayer.Event.EndReached -> move(1)
                     MediaPlayer.Event.EncounteredError ->
                         toast("No se pudo reproducir este archivo")
@@ -575,7 +710,8 @@ class MainActivity : Activity() {
 
     private fun requestMedia() {
         val needed = if (Build.VERSION.SDK_INT >= 33)
-            arrayOf(Manifest.permission.READ_MEDIA_AUDIO, Manifest.permission.READ_MEDIA_VIDEO)
+            arrayOf(Manifest.permission.READ_MEDIA_AUDIO, Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.POST_NOTIFICATIONS)
         else arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
         val missing = needed.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 7)
@@ -690,6 +826,7 @@ class MainActivity : Activity() {
         video.stopPlayback()
         current = null
         resumeAt = 0
+        removeNotification()
         screen.visibility = View.GONE
         back.visibility = View.GONE
         title.text = "Selecciona una canción o vídeo"
@@ -984,6 +1121,7 @@ class MainActivity : Activity() {
             title.text = clean(item.first)
             miniTitle.text = clean(item.first)
             showMiniCover(item.second)
+            if (isVideo) removeNotification()
             seek.progress = 0
             time.text = "00:00 / 00:00"
             video.visibility = if (isVideo) View.VISIBLE else View.GONE
@@ -1022,9 +1160,16 @@ class MainActivity : Activity() {
     private fun showMiniCover(uri: Uri) {
         miniCover.tag = uri.toString()
         miniCover.setImageResource(R.mipmap.ic_launcher)
+        notificationArt = BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher)
         thread {
-            val bitmap = readCover(uri, 128) ?: return@thread
-            runOnUiThread { if (miniCover.tag == uri.toString()) miniCover.setImageBitmap(bitmap) }
+            val bitmap = readCover(uri, 320) ?: return@thread
+            runOnUiThread {
+                if (miniCover.tag == uri.toString()) {
+                    miniCover.setImageBitmap(bitmap)
+                    notificationArt = bitmap
+                    if (serviceStarted) updateNotification(player.isPlaying)
+                }
+            }
         }
     }
 
@@ -1121,6 +1266,9 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         unregisterReceiver(installReceiver)
+        unregisterReceiver(controlReceiver)
+        removeNotification()
+        session.release()
         pool.shutdownNow()
         player.setEventListener(null)
         player.stop()
