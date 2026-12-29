@@ -78,6 +78,7 @@ class MainActivity : Activity() {
     private lateinit var time: TextView
     private var dragging = false
     private var controlsShown = true
+    private var videoRatio = android.util.Rational(16, 9)
     private var fullButtonOn = false
     private lateinit var fullButton: Button
     private lateinit var rotateButton: Button
@@ -340,7 +341,13 @@ class MainActivity : Activity() {
         // Video con el reproductor del propio Android
         video = VideoView(this)
         screen.addView(video, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
-        video.setOnPreparedListener {
+        video.setOnPreparedListener { mp ->
+            // La ventana flotante toma la forma del video (dentro de lo que Android permite)
+            if (mp.videoWidth > 0 && mp.videoHeight > 0) {
+                val shape = mp.videoWidth.toFloat() / mp.videoHeight
+                videoRatio = android.util.Rational(
+                    (shape.coerceIn(0.45f, 2.3f) * 1000).toInt(), 1000)
+            }
             if (resumeAt > 0) video.seekTo(resumeAt)
             resumeAt = 0
             if (page == 1) {
@@ -834,6 +841,39 @@ class MainActivity : Activity() {
         showPage(0)
     }
 
+    private fun floatingParams(): android.app.PictureInPictureParams {
+        val playing = video.isPlaying
+        val icon = android.graphics.drawable.Icon.createWithResource(this,
+            if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play)
+        val intent = PendingIntent.getBroadcast(this, 2,
+            Intent(controlAction).setPackage(packageName).putExtra("what", 2),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val label = if (playing) "Pausa" else "Play"
+        return android.app.PictureInPictureParams.Builder()
+            .setAspectRatio(videoRatio)
+            .setActions(listOf(android.app.RemoteAction(icon, label, label, intent)))
+            .build()
+    }
+
+    // Al salir de la app con un video en marcha, queda flotando
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (page == 1 && current != null && currentIsVideo && video.isPlaying) {
+            try {
+                enterPictureInPictureMode(floatingParams())
+            } catch (e: Exception) {
+                toast("Este teléfono no permite la ventana flotante")
+            }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        floating: Boolean, newConfig: android.content.res.Configuration) {
+        super.onPictureInPictureModeChanged(floating, newConfig)
+        controlsShown = false
+        applyLayout()
+    }
+
     private fun sideways() = resources.configuration.orientation ==
         android.content.res.Configuration.ORIENTATION_LANDSCAPE
 
@@ -862,10 +902,11 @@ class MainActivity : Activity() {
 
     private fun applyLayout() {
         val isVideo = current != null && currentIsVideo
-        val full = isVideo && page == 1 && (fullMode || sideways())
+        val floating = isInPictureInPictureMode
+        val full = isVideo && page == 1 && (fullMode || sideways() || floating)
         isFull = full
         fun show(v: View, yes: Boolean) { v.visibility = if (yes) View.VISIBLE else View.GONE }
-        val buttons = page == 1 && (!full || controlsShown)
+        val buttons = page == 1 && !floating && (!full || controlsShown)
 
         fullHidden.forEach { show(it, !full) }
         show(header, !full)
@@ -957,6 +998,7 @@ class MainActivity : Activity() {
     private fun showPlaying(playing: Boolean) {
         play.text = if (playing) "Ⅱ Pausa" else "▶ Play"
         miniPlay.text = if (playing) "Ⅱ" else "▶"
+        if (isInPictureInPictureMode) setPictureInPictureParams(floatingParams())
         wave.moving = playing && !currentIsVideo
         wave.invalidate()
         if (playing) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
