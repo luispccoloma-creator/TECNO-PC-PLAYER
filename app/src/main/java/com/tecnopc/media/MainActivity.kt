@@ -22,6 +22,7 @@ import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.provider.DocumentsContract
 import android.util.LruCache
 import android.util.Size
 import android.view.Gravity
@@ -48,6 +49,11 @@ class MainActivity : Activity() {
     private lateinit var musicTab: Button
     private lateinit var videoTab: Button
     private lateinit var video: VLCVideoLayout
+    private lateinit var screen: FrameLayout
+    private lateinit var art: ImageView
+    private lateinit var back: Button
+    private lateinit var empty: TextView
+    private var loadNumber = 0
 
     private val entries = mutableListOf<Pair<String, Uri>>()
     private var index = -1
@@ -115,9 +121,20 @@ class MainActivity : Activity() {
         header.addView(label("TecnoPC Media", 24f).apply { setTypeface(null, Typeface.BOLD) })
         root.addView(header)
 
+        // Boton Atras: solo se ve mientras hay algo abierto
+        val backRow = LinearLayout(this)
+        root.addView(backRow)
+        back = button(backRow, "⬅ Atrás") { closeScreen() }
+        back.visibility = View.GONE
+
+        // Pantalla de tamaño fijo: video, o caratula si es musica
+        screen = FrameLayout(this)
+        screen.visibility = View.GONE
         video = VLCVideoLayout(this)
-        video.visibility = View.GONE
-        root.addView(video, LinearLayout.LayoutParams(-1, dp(230)))
+        screen.addView(video, FrameLayout.LayoutParams(-1, -1))
+        art = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+        screen.addView(art, FrameLayout.LayoutParams(-1, -1))
+        root.addView(screen, LinearLayout.LayoutParams(-1, dp(230)))
 
         list = ListView(this).apply {
             divider = null
@@ -128,7 +145,7 @@ class MainActivity : Activity() {
                 start(entries[position], showingVideos)
             }
         }
-        val empty = label("No hay archivos para mostrar.\nRevisa los permisos de la app.", 15f)
+        empty = label("No hay archivos para mostrar.\nElige otra carpeta o revisa los permisos.", 15f)
         val holder = FrameLayout(this)
         holder.addView(list, FrameLayout.LayoutParams(-1, -1))
         holder.addView(empty, FrameLayout.LayoutParams(-1, -2))
@@ -155,8 +172,8 @@ class MainActivity : Activity() {
         // Pestanas en la parte de abajo
         val tabs = LinearLayout(this)
         root.addView(tabs)
-        musicTab = button(tabs, "♫ Música") { load(false) }
-        videoTab = button(tabs, "🎬 Vídeos") { load(true) }
+        musicTab = button(tabs, "♫ Música") { chooseSource(false) }
+        videoTab = button(tabs, "🎬 Vídeos") { chooseSource(true) }
 
         player.setEventListener { e ->
             val type = e.type
@@ -315,6 +332,14 @@ class MainActivity : Activity() {
         videoTab.background = box(if (videos) Color.rgb(25, 95, 40) else dark)
         entries.clear()
         index = -1
+        loadNumber++
+        (list.adapter as BaseAdapter).notifyDataSetChanged()
+
+        val folder = prefs().getString(folderKey(videos), null)
+        if (folder != null) {
+            loadFolder(Uri.parse(folder), videos, loadNumber)
+            return
+        }
 
         val base = if (videos) MediaStore.Video.Media.EXTERNAL_CONTENT_URI
         else MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
@@ -333,6 +358,83 @@ class MainActivity : Activity() {
 
         (list.adapter as BaseAdapter).notifyDataSetChanged()
         index = entries.indexOfFirst { it.second == current?.second }
+    }
+
+    private fun prefs() = getSharedPreferences("tecnopc", Context.MODE_PRIVATE)
+
+    private fun folderKey(videos: Boolean) = if (videos) "carpetaVideos" else "carpetaMusica"
+
+    private fun chooseSource(videos: Boolean) {
+        load(videos)
+        val kind = if (videos) "vídeos" else "música"
+        val options = arrayOf("📁 Elegir carpeta (celular o Micro SD)", "📱 Ver todo (celular y Micro SD)")
+        AlertDialog.Builder(this)
+            .setTitle("¿De dónde quieres ver $kind?")
+            .setItems(options) { _, which ->
+                if (which == 0) {
+                    startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),
+                        if (videos) 10 else 9)
+                } else {
+                    prefs().edit().remove(folderKey(videos)).apply()
+                    load(videos)
+                }
+            }
+            .show()
+    }
+
+    // Busca en la carpeta elegida y en sus subcarpetas
+    private fun loadFolder(tree: Uri, videos: Boolean, number: Int) {
+        thread {
+            val found = mutableListOf<Pair<String, Uri>>()
+            val wanted = if (videos) "video/" else "audio/"
+            try {
+                val pending = mutableListOf(DocumentsContract.getTreeDocumentId(tree))
+                while (pending.isNotEmpty() && number == loadNumber) {
+                    val children = DocumentsContract.buildChildDocumentsUriUsingTree(
+                        tree, pending.removeAt(0))
+                    contentResolver.query(children, arrayOf(
+                        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                        DocumentsContract.Document.COLUMN_MIME_TYPE), null, null, null)?.use { c ->
+                        while (c.moveToNext()) {
+                            val id = c.getString(0)
+                            val name = c.getString(1) ?: "Sin título"
+                            val mime = c.getString(2) ?: ""
+                            if (mime == DocumentsContract.Document.MIME_TYPE_DIR) pending.add(id)
+                            else if (mime.startsWith(wanted))
+                                found.add(name to DocumentsContract.buildDocumentUriUsingTree(tree, id))
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread { toast("No se pudo leer la carpeta. Elígela otra vez.") }
+            }
+            runOnUiThread {
+                if (number != loadNumber) return@runOnUiThread
+                entries.clear()
+                entries.addAll(found.sortedBy { it.first.lowercase() })
+                (list.adapter as BaseAdapter).notifyDataSetChanged()
+                index = entries.indexOfFirst { it.second == current?.second }
+            }
+        }
+    }
+
+    private fun closeScreen() {
+        player.stop()
+        if (attached) { player.detachViews(); attached = false }
+        current = null
+        screen.visibility = View.GONE
+        back.visibility = View.GONE
+        title.text = "Selecciona una canción o vídeo"
+        play.text = "▶ Play"
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    // El boton atras del telefono tambien vuelve a la lista
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (screen.visibility == View.VISIBLE) closeScreen()
+        else @Suppress("DEPRECATION") super.onBackPressed()
     }
 
     // Cada fila: caratula a la izquierda y nombre a la derecha
@@ -388,22 +490,29 @@ class MainActivity : Activity() {
     }
 
     private fun readCover(uri: Uri): Bitmap? {
+        val reader = MediaMetadataRetriever()
         try {
-            if (Build.VERSION.SDK_INT >= 29) {
-                return contentResolver.loadThumbnail(uri, Size(320, 240), null)
-            }
-            val reader = MediaMetadataRetriever()
-            try {
-                reader.setDataSource(this, uri)
-                val art = reader.embeddedPicture
-                val full = if (art != null) BitmapFactory.decodeByteArray(art, 0, art.size)
-                else reader.frameAtTime
-                return full?.let { Bitmap.createScaledBitmap(it, 320, 240, true) }
-            } finally {
-                reader.release()
+            reader.setDataSource(this, uri)
+            val picture = reader.embeddedPicture
+            val full = if (picture != null) BitmapFactory.decodeByteArray(picture, 0, picture.size)
+            else reader.frameAtTime
+            if (full != null) {
+                val scale = minOf(1f, 640f / maxOf(full.width, full.height))
+                return Bitmap.createScaledBitmap(full,
+                    maxOf(1, (full.width * scale).toInt()),
+                    maxOf(1, (full.height * scale).toInt()), true)
             }
         } catch (e: Exception) {
-            return null
+            // Se intenta con la miniatura de Android
+        } finally {
+            reader.release()
+        }
+        return try {
+            if (Build.VERSION.SDK_INT >= 29)
+                contentResolver.loadThumbnail(uri, Size(640, 640), null)
+            else null
+        } catch (e: Exception) {
+            null
         }
     }
 
@@ -418,17 +527,39 @@ class MainActivity : Activity() {
             current = item
             currentIsVideo = isVideo
             title.text = item.first
+            screen.visibility = View.VISIBLE
+            back.visibility = View.VISIBLE
             video.visibility = if (isVideo) View.VISIBLE else View.GONE
-            if (isVideo) {
-                player.attachViews(video, null, false, false)
-                attached = true
+            art.visibility = if (isVideo) View.GONE else View.VISIBLE
+            if (!isVideo) showBigCover(item.second)
+
+            // Espera a que la pantalla este lista antes de reproducir
+            screen.post {
+                if (current !== item || attached || isDestroyed) return@post
+                try {
+                    if (isVideo) {
+                        player.attachViews(video, null, false, true)
+                        attached = true
+                    }
+                    val media = Media(vlc, descriptor)
+                    player.media = media
+                    media.release()
+                    player.play()
+                } catch (e: Exception) {
+                    toast("No se pudo reproducir este archivo")
+                }
             }
-            val media = Media(vlc, descriptor)
-            player.media = media
-            media.release()
-            player.play()
         } catch (e: Exception) {
             toast("No se pudo abrir el archivo")
+        }
+    }
+
+    private fun showBigCover(uri: Uri) {
+        art.tag = uri.toString()
+        art.setImageResource(R.mipmap.ic_launcher)
+        thread {
+            val bitmap = readCover(uri) ?: return@thread
+            runOnUiThread { if (art.tag == uri.toString()) art.setImageBitmap(bitmap) }
         }
     }
 
@@ -459,6 +590,13 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         val uri = data?.data
+        if ((requestCode == 9 || requestCode == 10) && resultCode == RESULT_OK && uri != null) {
+            val videos = requestCode == 10
+            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            prefs().edit().putString(folderKey(videos), uri.toString()).apply()
+            load(videos)
+            return
+        }
         if (requestCode != 8 || resultCode != RESULT_OK || uri == null) return
         var name = "Archivo"
         contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
