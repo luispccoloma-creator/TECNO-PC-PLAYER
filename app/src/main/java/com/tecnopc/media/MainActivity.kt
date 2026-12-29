@@ -105,7 +105,7 @@ class MainActivity : Activity() {
         window.statusBarColor = Color.BLACK
         window.navigationBarColor = Color.BLACK
 
-        vlc = LibVLC(this, arrayListOf("--no-drop-late-frames", "--no-skip-frames"))
+        vlc = LibVLC(this)
         player = MediaPlayer(vlc)
 
         val root = LinearLayout(this).apply {
@@ -592,10 +592,12 @@ class MainActivity : Activity() {
                 if (current !== item || attached || isDestroyed) return@post
                 try {
                     if (isVideo) {
-                        player.attachViews(video, null, false, true)
+                        player.attachViews(video, null, false, false)
                         attached = true
                     }
                     val media = Media(vlc, descriptor)
+                    // Decodificar por software: evita que se congele en algunos telefonos
+                    if (isVideo) media.setHWDecoderEnabled(false, false)
                     player.media = media
                     media.release()
                     player.play()
