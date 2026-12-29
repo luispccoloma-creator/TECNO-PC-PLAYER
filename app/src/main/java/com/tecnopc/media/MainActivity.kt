@@ -54,6 +54,8 @@ class MainActivity : Activity() {
     private lateinit var time: TextView
     private var dragging = false
     private var controlsShown = true
+    private var fullButtonOn = false
+    private lateinit var fullButton: Button
     private val fullHidden = mutableListOf<View>()
     private lateinit var backRow: LinearLayout
     private lateinit var controlsRow: LinearLayout
@@ -151,6 +153,7 @@ class MainActivity : Activity() {
         root.addView(backRow)
         back = button(backRow, "⬅ Atrás") { closeScreen() }
         back.visibility = View.GONE
+        fullButton = button(backRow, "⛶ Pantalla completa") { toggleFull() }
 
         // Pantalla de tamaño fijo: video, o caratula si es musica
         screen = FrameLayout(this)
@@ -542,14 +545,25 @@ class MainActivity : Activity() {
         title.text = "Selecciona una canción o vídeo"
         seekRow.visibility = View.GONE
         showPlaying(false)
+        fullButtonOn = false
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         applyLayout()
     }
 
+    private fun sideways() = resources.configuration.orientation ==
+        android.content.res.Configuration.ORIENTATION_LANDSCAPE
+
+    // Gira la pantalla sin tener que virar el celular
+    private fun toggleFull() {
+        fullButtonOn = !sideways()
+        requestedOrientation = if (fullButtonOn) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+    }
+
     private fun applyLayout() {
-        val sideways = resources.configuration.orientation ==
-            android.content.res.Configuration.ORIENTATION_LANDSCAPE
-        val full = sideways && current != null && currentIsVideo
+        val full = sideways() && current != null && currentIsVideo
+        fullButton.visibility = if (current != null && currentIsVideo) View.VISIBLE else View.GONE
+        fullButton.text = if (full) "Salir de pantalla completa" else "⛶ Pantalla completa"
         fullHidden.forEach { it.visibility = if (full) View.GONE else View.VISIBLE }
         val buttons = !full || controlsShown
         backRow.visibility = if (buttons) View.VISIBLE else View.GONE
@@ -747,8 +761,12 @@ class MainActivity : Activity() {
             art.visibility = if (isVideo) View.GONE else View.VISIBLE
             wave.visibility = if (isVideo) View.GONE else View.VISIBLE
             showPlaying(false)
-            requestedOrientation = if (isVideo) ActivityInfo.SCREEN_ORIENTATION_SENSOR
-            else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            if (!isVideo) fullButtonOn = false
+            requestedOrientation = when {
+                !isVideo -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                fullButtonOn -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR
+            }
             applyLayout()
 
             if (isVideo) {
