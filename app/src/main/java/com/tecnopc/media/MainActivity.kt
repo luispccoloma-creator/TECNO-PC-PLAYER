@@ -53,6 +53,10 @@ class MainActivity : Activity() {
     private lateinit var seek: SeekBar
     private lateinit var time: TextView
     private var dragging = false
+    private var controlsShown = true
+    private val fullHidden = mutableListOf<View>()
+    private lateinit var backRow: LinearLayout
+    private lateinit var controlsRow: LinearLayout
     private val rain = HackerBackground()
 
     // Reloj de la animacion y de la barra de avance
@@ -143,7 +147,7 @@ class MainActivity : Activity() {
         root.addView(header)
 
         // Boton Atras: solo se ve mientras hay algo abierto
-        val backRow = LinearLayout(this)
+        backRow = LinearLayout(this)
         root.addView(backRow)
         back = button(backRow, "⬅ Atrás") { closeScreen() }
         back.visibility = View.GONE
@@ -214,6 +218,7 @@ class MainActivity : Activity() {
         })
 
         val controls = LinearLayout(this)
+        controlsRow = controls
         root.addView(controls)
         button(controls, "⏮ Anterior") { move(-1) }
         play = button(controls, "▶ Play") { togglePlay() }
@@ -229,6 +234,18 @@ class MainActivity : Activity() {
         root.addView(tabs)
         musicTab = button(tabs, "♫ Música") { chooseSource(false) }
         videoTab = button(tabs, "🎬 Vídeos") { chooseSource(true) }
+
+        fullHidden.addAll(listOf(header, holder, title, extra, tabs))
+        // Con el celular de lado, un toque muestra u oculta los botones
+        screen.setOnClickListener {
+            controlsShown = !controlsShown
+            applyLayout()
+        }
+        // Mantener presionado un archivo permite borrarlo
+        list.setOnItemLongClickListener { _, _, position, _ ->
+            askDelete(entries[position])
+            true
+        }
 
         player.setEventListener { e ->
             val type = e.type
@@ -525,6 +542,81 @@ class MainActivity : Activity() {
         title.text = "Selecciona una canción o vídeo"
         seekRow.visibility = View.GONE
         showPlaying(false)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        applyLayout()
+    }
+
+    private fun applyLayout() {
+        val sideways = resources.configuration.orientation ==
+            android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        val full = sideways && current != null && currentIsVideo
+        fullHidden.forEach { it.visibility = if (full) View.GONE else View.VISIBLE }
+        val buttons = !full || controlsShown
+        backRow.visibility = if (buttons) View.VISIBLE else View.GONE
+        controlsRow.visibility = if (buttons) View.VISIBLE else View.GONE
+        seekRow.visibility = if (current != null && buttons) View.VISIBLE else View.GONE
+        screen.layoutParams = if (full) LinearLayout.LayoutParams(-1, 0, 1f)
+        else LinearLayout.LayoutParams(-1, dp(230))
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility = if (full)
+            View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        else 0
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        controlsShown = false
+        applyLayout()
+    }
+
+    private var toDelete: Uri? = null
+
+    private fun askDelete(item: Pair<String, Uri>) {
+        // Desde Android 11 la confirmacion la muestra el propio telefono
+        if (Build.VERSION.SDK_INT >= 30 && !DocumentsContract.isDocumentUri(this, item.second)) {
+            delete(item.second)
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("¿Borrar este archivo?")
+            .setMessage(item.first + "\n\nSe borrará para siempre.")
+            .setPositiveButton("Borrar") { _, _ -> delete(item.second) }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun delete(uri: Uri) {
+        toDelete = uri
+        try {
+            if (current?.second == uri) closeScreen()
+            if (DocumentsContract.isDocumentUri(this, uri)) {
+                if (DocumentsContract.deleteDocument(contentResolver, uri)) deleted()
+                else toast("No se pudo borrar")
+            } else if (Build.VERSION.SDK_INT >= 30) {
+                val request = MediaStore.createDeleteRequest(contentResolver, listOf(uri))
+                startIntentSenderForResult(request.intentSender, 11, null, 0, 0, 0)
+            } else if (Build.VERSION.SDK_INT < 29 && checkSelfPermission(
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 12)
+                toast("Acepta el permiso y vuelve a intentarlo")
+            } else {
+                if (contentResolver.delete(uri, null, null) > 0) deleted()
+                else toast("No se pudo borrar")
+            }
+        } catch (e: Exception) {
+            if (Build.VERSION.SDK_INT >= 29 && e is android.app.RecoverableSecurityException) {
+                startIntentSenderForResult(
+                    e.userAction.actionIntent.intentSender, 13, null, 0, 0, 0)
+            } else {
+                toast("No se pudo borrar. Si usas una carpeta, elígela otra vez.")
+            }
+        }
+    }
+
+    private fun deleted() {
+        toast("Archivo borrado")
+        load(showingVideos)
     }
 
     private fun showPlaying(playing: Boolean) {
@@ -655,6 +747,9 @@ class MainActivity : Activity() {
             art.visibility = if (isVideo) View.GONE else View.VISIBLE
             wave.visibility = if (isVideo) View.GONE else View.VISIBLE
             showPlaying(false)
+            requestedOrientation = if (isVideo) ActivityInfo.SCREEN_ORIENTATION_SENSOR
+            else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            applyLayout()
 
             if (isVideo) {
                 video.setVideoURI(item.second)
@@ -714,10 +809,17 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 11 || requestCode == 13) {
+            if (resultCode == RESULT_OK) {
+                if (requestCode == 11) deleted() else toDelete?.let { delete(it) }
+            }
+            return
+        }
         val uri = data?.data
         if ((requestCode == 9 || requestCode == 10) && resultCode == RESULT_OK && uri != null) {
             val videos = requestCode == 10
-            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            contentResolver.takePersistableUriPermission(uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
             prefs().edit().putString(folderKey(videos), uri.toString()).apply()
             load(videos)
             return
