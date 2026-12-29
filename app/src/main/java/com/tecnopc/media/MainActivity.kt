@@ -64,11 +64,17 @@ class MainActivity : Activity() {
     private var file: ParcelFileDescriptor? = null
 
     // Caratulas: se cargan en segundo plano y se guardan en memoria
-    private val pool = Executors.newFixedThreadPool(3)
+    private val pool = Executors.newFixedThreadPool(2) { task ->
+        Thread {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+            task.run()
+        }
+    }
     private val covers = object : LruCache<String, Bitmap>(16 * 1024) {
         override fun sizeOf(key: String, value: Bitmap) = value.byteCount / 1024
     }
     private val noCover = mutableSetOf<String>()
+    private val loading = mutableSetOf<String>()
 
     private var updating = false
     private val installAction = "com.tecnopc.media.INSTALL"
@@ -250,7 +256,26 @@ class MainActivity : Activity() {
         }
         if (updating) return
         updating = true
-        toast("Descargando actualización...")
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            isIndeterminate = true
+        }
+        val status = TextView(this).apply {
+            text = "Conectando..."
+            gravity = Gravity.CENTER
+            textSize = 16f
+        }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(16), dp(24), dp(16))
+            addView(bar, LinearLayout.LayoutParams(-1, -2))
+            addView(status)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Descargando actualización")
+            .setView(panel)
+            .setCancelable(false)
+            .show()
         thread {
             try {
                 val installer = packageManager.packageInstaller
@@ -262,7 +287,27 @@ class MainActivity : Activity() {
                     connection.readTimeout = 30000
                     connection.inputStream.use { input ->
                         session.openWrite("update.apk", 0, -1).use { output ->
-                            input.copyTo(output)
+                            val total = connection.contentLengthLong
+                            val buffer = ByteArray(64 * 1024)
+                            var done = 0L
+                            var shown = -1
+                            while (true) {
+                                val count = input.read(buffer)
+                                if (count < 0) break
+                                output.write(buffer, 0, count)
+                                done += count
+                                if (total > 0) {
+                                    val percent = (done * 100 / total).toInt()
+                                    if (percent != shown) {
+                                        shown = percent
+                                        runOnUiThread {
+                                            bar.isIndeterminate = false
+                                            bar.progress = percent
+                                            status.text = "$percent %  (${done / 1048576} de ${total / 1048576} MB)"
+                                        }
+                                    }
+                                }
+                            }
                             session.fsync(output)
                         }
                     }
@@ -276,6 +321,7 @@ class MainActivity : Activity() {
                 runOnUiThread { toast("Falló la descarga. Inténtalo otra vez.") }
             } finally {
                 updating = false
+                runOnUiThread { if (!isFinishing && !isDestroyed) dialog.dismiss() }
             }
         }
     }
@@ -341,21 +387,34 @@ class MainActivity : Activity() {
             return
         }
 
+        loadPhone(videos, loadNumber)
+    }
+
+    private fun loadPhone(videos: Boolean, number: Int) {
         val base = if (videos) MediaStore.Video.Media.EXTERNAL_CONTENT_URI
         else MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
-        try {
-            contentResolver.query(base,
-                arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME),
-                null, null, MediaStore.MediaColumns.DATE_ADDED + " DESC")?.use { c ->
-                while (c.moveToNext()) {
-                    val uri = Uri.withAppendedPath(base, c.getLong(0).toString())
-                    entries.add((c.getString(1) ?: "Sin título") to uri)
+        thread {
+            val found = mutableListOf<Pair<String, Uri>>()
+            try {
+                contentResolver.query(base,
+                    arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME),
+                    null, null, MediaStore.MediaColumns.DATE_ADDED + " DESC")?.use { c ->
+                    while (c.moveToNext()) {
+                        val uri = Uri.withAppendedPath(base, c.getLong(0).toString())
+                        found.add((c.getString(1) ?: "Sin título") to uri)
+                    }
                 }
+            } catch (e: Exception) {
+                runOnUiThread { toast("Concede permiso para acceder a tus archivos") }
             }
-        } catch (e: SecurityException) {
-            toast("Concede permiso para acceder a tus archivos")
+            runOnUiThread { showEntries(found, number) }
         }
+    }
 
+    private fun showEntries(found: List<Pair<String, Uri>>, number: Int) {
+        if (number != loadNumber || isDestroyed) return
+        entries.clear()
+        entries.addAll(found)
         (list.adapter as BaseAdapter).notifyDataSetChanged()
         index = entries.indexOfFirst { it.second == current?.second }
     }
@@ -409,13 +468,7 @@ class MainActivity : Activity() {
             } catch (e: Exception) {
                 runOnUiThread { toast("No se pudo leer la carpeta. Elígela otra vez.") }
             }
-            runOnUiThread {
-                if (number != loadNumber) return@runOnUiThread
-                entries.clear()
-                entries.addAll(found.sortedBy { it.first.lowercase() })
-                (list.adapter as BaseAdapter).notifyDataSetChanged()
-                index = entries.indexOfFirst { it.second == current?.second }
-            }
+            runOnUiThread { showEntries(found.sortedBy { it.first.lowercase() }, number) }
         }
     }
 
@@ -473,31 +526,32 @@ class MainActivity : Activity() {
         }
         // Imagen de reserva si el archivo no tiene caratula
         image.setImageResource(R.mipmap.ic_launcher)
-        if (key in noCover) return
+        if (key in noCover || !loading.add(key)) return
         pool.execute {
-            // Si la fila ya muestra otro archivo, no hace falta cargar este
-            if (image.tag != key) return@execute
-            val bitmap = readCover(uri)
+            val bitmap = readCover(uri, 256)
             runOnUiThread {
+                loading.remove(key)
                 if (bitmap == null) {
                     noCover.add(key)
                 } else {
                     covers.put(key, bitmap)
-                    if (image.tag == key) image.setImageBitmap(bitmap)
+                    (list.adapter as BaseAdapter).notifyDataSetChanged()
                 }
             }
         }
     }
 
-    private fun readCover(uri: Uri): Bitmap? {
+    private fun readCover(uri: Uri, side: Int): Bitmap? {
         val reader = MediaMetadataRetriever()
         try {
             reader.setDataSource(this, uri)
             val picture = reader.embeddedPicture
             val full = if (picture != null) BitmapFactory.decodeByteArray(picture, 0, picture.size)
-            else reader.frameAtTime
+            else if (reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) != null)
+                reader.frameAtTime
+            else null
             if (full != null) {
-                val scale = minOf(1f, 640f / maxOf(full.width, full.height))
+                val scale = minOf(1f, side.toFloat() / maxOf(full.width, full.height))
                 return Bitmap.createScaledBitmap(full,
                     maxOf(1, (full.width * scale).toInt()),
                     maxOf(1, (full.height * scale).toInt()), true)
@@ -509,7 +563,7 @@ class MainActivity : Activity() {
         }
         return try {
             if (Build.VERSION.SDK_INT >= 29)
-                contentResolver.loadThumbnail(uri, Size(640, 640), null)
+                contentResolver.loadThumbnail(uri, Size(side, side), null)
             else null
         } catch (e: Exception) {
             null
@@ -558,7 +612,7 @@ class MainActivity : Activity() {
         art.tag = uri.toString()
         art.setImageResource(R.mipmap.ic_launcher)
         thread {
-            val bitmap = readCover(uri) ?: return@thread
+            val bitmap = readCover(uri, 640) ?: return@thread
             runOnUiThread { if (art.tag == uri.toString()) art.setImageBitmap(bitmap) }
         }
     }
