@@ -56,6 +56,10 @@ class MainActivity : Activity() {
     private var controlsShown = true
     private var fullButtonOn = false
     private lateinit var fullButton: Button
+    private lateinit var rotateButton: Button
+    private lateinit var rootView: LinearLayout
+    private var fullMode = false
+    private var isFull = false
     private val fullHidden = mutableListOf<View>()
     private lateinit var backRow: LinearLayout
     private lateinit var controlsRow: LinearLayout
@@ -135,10 +139,12 @@ class MainActivity : Activity() {
             // Deja libre la zona de la camara y de los botones del telefono
             setOnApplyWindowInsetsListener { v, i ->
                 @Suppress("DEPRECATION")
-                v.setPadding(dp(12), i.systemWindowInsetTop + dp(8), dp(12), i.systemWindowInsetBottom + dp(8))
+                if (isFull) v.setPadding(0, 0, 0, 0)
+                else v.setPadding(dp(12), i.systemWindowInsetTop + dp(8), dp(12), i.systemWindowInsetBottom + dp(8))
                 i
             }
         }
+        rootView = root
         setContentView(root)
 
         // Logo y titulo
@@ -153,7 +159,8 @@ class MainActivity : Activity() {
         root.addView(backRow)
         back = button(backRow, "⬅ Atrás") { closeScreen() }
         back.visibility = View.GONE
-        fullButton = button(backRow, "⛶ Pantalla completa") { toggleFull() }
+        fullButton = button(backRow, "⛶ Completa") { toggleFull() }
+        rotateButton = button(backRow, "🔄 Girar") { rotate() }
 
         // Pantalla de tamaño fijo: video, o caratula si es musica
         screen = FrameLayout(this)
@@ -546,6 +553,7 @@ class MainActivity : Activity() {
         seekRow.visibility = View.GONE
         showPlaying(false)
         fullButtonOn = false
+        fullMode = false
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         applyLayout()
     }
@@ -553,17 +561,38 @@ class MainActivity : Activity() {
     private fun sideways() = resources.configuration.orientation ==
         android.content.res.Configuration.ORIENTATION_LANDSCAPE
 
-    // Gira la pantalla sin tener que virar el celular
+    // Pantalla completa sin girar (o salir de ella)
     private fun toggleFull() {
+        if (isFull) {
+            fullMode = false
+            if (sideways()) {
+                fullButtonOn = false
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
+        } else {
+            fullMode = true
+            controlsShown = false
+        }
+        applyLayout()
+    }
+
+    // Vira el video de lado o lo regresa, sin mover el celular
+    private fun rotate() {
         fullButtonOn = !sideways()
+        if (!fullButtonOn) fullMode = isFull
         requestedOrientation = if (fullButtonOn) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
     }
 
     private fun applyLayout() {
-        val full = sideways() && current != null && currentIsVideo
-        fullButton.visibility = if (current != null && currentIsVideo) View.VISIBLE else View.GONE
-        fullButton.text = if (full) "Salir de pantalla completa" else "⛶ Pantalla completa"
+        val isVideo = current != null && currentIsVideo
+        val full = isVideo && (fullMode || sideways())
+        isFull = full
+        fullButton.visibility = if (isVideo) View.VISIBLE else View.GONE
+        rotateButton.visibility = if (isVideo) View.VISIBLE else View.GONE
+        fullButton.text = if (full) "✖ Salir" else "⛶ Completa"
+        screen.setBackgroundColor(if (isVideo) Color.BLACK else Color.TRANSPARENT)
+        if (full) rootView.setPadding(0, 0, 0, 0) else rootView.requestApplyInsets()
         fullHidden.forEach { it.visibility = if (full) View.GONE else View.VISIBLE }
         val buttons = !full || controlsShown
         backRow.visibility = if (buttons) View.VISIBLE else View.GONE
@@ -761,7 +790,10 @@ class MainActivity : Activity() {
             art.visibility = if (isVideo) View.GONE else View.VISIBLE
             wave.visibility = if (isVideo) View.GONE else View.VISIBLE
             showPlaying(false)
-            if (!isVideo) fullButtonOn = false
+            if (!isVideo) {
+                fullButtonOn = false
+                fullMode = false
+            }
             requestedOrientation = when {
                 !isVideo -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                 fullButtonOn -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
