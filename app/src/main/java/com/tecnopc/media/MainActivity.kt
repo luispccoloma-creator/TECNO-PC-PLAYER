@@ -38,7 +38,6 @@ import org.json.JSONObject
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
-import org.videolan.libvlc.util.VLCVideoLayout
 
 class MainActivity : Activity() {
     private lateinit var vlc: LibVLC
@@ -48,7 +47,24 @@ class MainActivity : Activity() {
     private lateinit var play: Button
     private lateinit var musicTab: Button
     private lateinit var videoTab: Button
-    private lateinit var video: VLCVideoLayout
+    private lateinit var video: VideoView
+    private lateinit var wave: WaveView
+    private lateinit var seekRow: LinearLayout
+    private lateinit var seek: SeekBar
+    private lateinit var time: TextView
+    private var dragging = false
+    private val rain = HackerBackground()
+
+    // Reloj de la animacion y de la barra de avance
+    private val handler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val tick = object : Runnable {
+        override fun run() {
+            rain.phase += 1
+            rain.invalidateSelf()
+            updateProgress()
+            handler.postDelayed(this, 100)
+        }
+    }
     private lateinit var screen: FrameLayout
     private lateinit var art: ImageView
     private lateinit var back: Button
@@ -58,7 +74,6 @@ class MainActivity : Activity() {
     private val entries = mutableListOf<Pair<String, Uri>>()
     private var index = -1
     private var showingVideos = false
-    private var attached = false
     private var current: Pair<String, Uri>? = null
     private var currentIsVideo = false
     private var file: ParcelFileDescriptor? = null
@@ -110,7 +125,7 @@ class MainActivity : Activity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = HackerBackground()
+            background = rain
             // Deja libre la zona de la camara y de los botones del telefono
             setOnApplyWindowInsetsListener { v, i ->
                 @Suppress("DEPRECATION")
@@ -136,10 +151,23 @@ class MainActivity : Activity() {
         // Pantalla de tamaño fijo: video, o caratula si es musica
         screen = FrameLayout(this)
         screen.visibility = View.GONE
-        video = VLCVideoLayout(this)
-        screen.addView(video, FrameLayout.LayoutParams(-1, -1))
+        // Video con el reproductor del propio Android
+        video = VideoView(this)
+        screen.addView(video, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+        video.setOnPreparedListener {
+            video.start()
+            showPlaying(true)
+        }
+        video.setOnCompletionListener { move(1) }
+        video.setOnErrorListener { _, _, _ ->
+            showPlaying(false)
+            toast("Este teléfono no puede reproducir ese formato de vídeo")
+            true
+        }
         art = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
         screen.addView(art, FrameLayout.LayoutParams(-1, -1))
+        wave = WaveView(this)
+        screen.addView(wave, FrameLayout.LayoutParams(-1, dp(60), Gravity.BOTTOM))
         root.addView(screen, LinearLayout.LayoutParams(-1, dp(230)))
 
         list = ListView(this).apply {
@@ -164,6 +192,27 @@ class MainActivity : Activity() {
         }
         root.addView(title)
 
+        seekRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        seek = SeekBar(this).apply { max = 1000 }
+        time = label("00:00 / 00:00", 12f)
+        seekRow.addView(seek, LinearLayout.LayoutParams(0, dp(36), 1f))
+        seekRow.addView(time)
+        seekRow.visibility = View.GONE
+        root.addView(seekRow)
+        seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {}
+            override fun onStartTrackingTouch(bar: SeekBar) { dragging = true }
+            override fun onStopTrackingTouch(bar: SeekBar) {
+                dragging = false
+                if (currentIsVideo) {
+                    if (video.duration > 0)
+                        video.seekTo((video.duration.toLong() * bar.progress / 1000).toInt())
+                } else if (player.length > 0) {
+                    player.time = player.length * bar.progress / 1000
+                }
+            }
+        })
+
         val controls = LinearLayout(this)
         root.addView(controls)
         button(controls, "⏮ Anterior") { move(-1) }
@@ -185,14 +234,9 @@ class MainActivity : Activity() {
             val type = e.type
             runOnUiThread {
                 when (type) {
-                    MediaPlayer.Event.Playing -> {
-                        play.text = "Ⅱ Pausa"
-                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    }
-                    MediaPlayer.Event.Paused, MediaPlayer.Event.Stopped -> {
-                        play.text = "▶ Play"
-                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    }
+                    MediaPlayer.Event.Playing -> if (!currentIsVideo) showPlaying(true)
+                    MediaPlayer.Event.Paused, MediaPlayer.Event.Stopped ->
+                        if (!currentIsVideo) showPlaying(false)
                     MediaPlayer.Event.EndReached -> move(1)
                     MediaPlayer.Event.EncounteredError ->
                         toast("No se pudo reproducir este archivo")
@@ -474,13 +518,35 @@ class MainActivity : Activity() {
 
     private fun closeScreen() {
         player.stop()
-        if (attached) { player.detachViews(); attached = false }
+        video.stopPlayback()
         current = null
         screen.visibility = View.GONE
         back.visibility = View.GONE
         title.text = "Selecciona una canción o vídeo"
-        play.text = "▶ Play"
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        seekRow.visibility = View.GONE
+        showPlaying(false)
+    }
+
+    private fun showPlaying(playing: Boolean) {
+        play.text = if (playing) "Ⅱ Pausa" else "▶ Play"
+        wave.moving = playing && !currentIsVideo
+        wave.invalidate()
+        if (playing) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    private fun clock(ms: Long): String {
+        val seconds = ms / 1000
+        return String.format("%02d:%02d", seconds / 60, seconds % 60)
+    }
+
+    private fun updateProgress() {
+        if (current == null) return
+        val total = if (currentIsVideo) video.duration.toLong() else player.length
+        val now = if (currentIsVideo) video.currentPosition.toLong() else player.time
+        if (total <= 0) return
+        if (!dragging) seek.progress = (now * 1000 / total).toInt()
+        time.text = "${clock(now)} / ${clock(total)}"
     }
 
     // El boton atras del telefono tambien vuelve a la lista
@@ -573,37 +639,33 @@ class MainActivity : Activity() {
     private fun start(item: Pair<String, Uri>, isVideo: Boolean) {
         try {
             player.stop()
-            if (attached) { player.detachViews(); attached = false }
+            video.stopPlayback()
             file?.close()
-            file = contentResolver.openFileDescriptor(item.second, "r")
-            val descriptor = file?.fileDescriptor ?: return toast("No se pudo abrir el archivo")
+            file = null
 
             current = item
             currentIsVideo = isVideo
             title.text = item.first
             screen.visibility = View.VISIBLE
             back.visibility = View.VISIBLE
+            seekRow.visibility = View.VISIBLE
+            seek.progress = 0
+            time.text = "00:00 / 00:00"
             video.visibility = if (isVideo) View.VISIBLE else View.GONE
             art.visibility = if (isVideo) View.GONE else View.VISIBLE
-            if (!isVideo) showBigCover(item.second)
+            wave.visibility = if (isVideo) View.GONE else View.VISIBLE
+            showPlaying(false)
 
-            // Espera a que la pantalla este lista antes de reproducir
-            screen.post {
-                if (current !== item || attached || isDestroyed) return@post
-                try {
-                    if (isVideo) {
-                        player.attachViews(video, null, false, false)
-                        attached = true
-                    }
-                    val media = Media(vlc, descriptor)
-                    // Decodificar por software: evita que se congele en algunos telefonos
-                    if (isVideo) media.setHWDecoderEnabled(false, false)
-                    player.media = media
-                    media.release()
-                    player.play()
-                } catch (e: Exception) {
-                    toast("No se pudo reproducir este archivo")
-                }
+            if (isVideo) {
+                video.setVideoURI(item.second)
+            } else {
+                showBigCover(item.second)
+                file = contentResolver.openFileDescriptor(item.second, "r")
+                val descriptor = file?.fileDescriptor ?: return toast("No se pudo abrir el archivo")
+                val media = Media(vlc, descriptor)
+                player.media = media
+                media.release()
+                player.play()
             }
         } catch (e: Exception) {
             toast("No se pudo abrir el archivo")
@@ -623,6 +685,13 @@ class MainActivity : Activity() {
         val item = current
         when {
             item == null -> move(1)
+            currentIsVideo -> if (video.isPlaying) {
+                video.pause()
+                showPlaying(false)
+            } else {
+                video.start()
+                showPlaying(true)
+            }
             player.isPlaying -> player.pause()
             player.length > 0 && player.time < player.length -> player.play()
             else -> start(item, currentIsVideo)
@@ -663,8 +732,18 @@ class MainActivity : Activity() {
         video.post { start(name to uri, !isAudio) }
     }
 
+    override fun onStart() {
+        super.onStart()
+        handler.removeCallbacks(tick)
+        handler.post(tick)
+    }
+
     override fun onStop() {
-        if (currentIsVideo && player.isPlaying) player.pause()
+        handler.removeCallbacks(tick)
+        if (currentIsVideo && video.isPlaying) {
+            video.pause()
+            showPlaying(false)
+        }
         super.onStop()
     }
 
@@ -673,16 +752,37 @@ class MainActivity : Activity() {
         pool.shutdownNow()
         player.setEventListener(null)
         player.stop()
-        if (attached) player.detachViews()
+        video.stopPlayback()
         player.release()
         vlc.release()
         file?.close()
         super.onDestroy()
     }
 
+    // Barras que se mueven mientras suena la musica
+    private class WaveView(context: Context) : View(context) {
+        var moving = false
+        private val paint = Paint().apply { color = Color.argb(210, 57, 255, 75) }
+
+        override fun onDraw(canvas: Canvas) {
+            val bars = 28
+            val step = width / bars.toFloat()
+            val t = android.os.SystemClock.uptimeMillis() / 160.0
+            for (i in 0 until bars) {
+                val level = if (moving)
+                    0.15 + 0.85 * Math.abs(Math.sin(t + i * 0.7) * Math.cos(t * 0.6 + i * 0.31))
+                else 0.08
+                canvas.drawRect(i * step + 2, height - (height * level).toFloat(),
+                    (i + 1) * step - 2, height.toFloat(), paint)
+            }
+            if (moving) postInvalidateDelayed(50)
+        }
+    }
+
     // Fondo "hacker": degradado verde oscuro con codigo 0 y 1
     private class HackerBackground : Drawable() {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        var phase = 0
 
         override fun draw(canvas: Canvas) {
             val w = bounds.width().toFloat()
@@ -704,7 +804,7 @@ class MainActivity : Activity() {
                 var y = random.nextFloat() * h
                 for (n in 0 until 14) {
                     paint.alpha = 6 + n * 3
-                    canvas.drawText(if (random.nextBoolean()) "1" else "0", x, y % h, paint)
+                    canvas.drawText(if (random.nextBoolean()) "1" else "0", x, (y + phase * step / 6f) % h, paint)
                     y += step
                 }
                 x += step
