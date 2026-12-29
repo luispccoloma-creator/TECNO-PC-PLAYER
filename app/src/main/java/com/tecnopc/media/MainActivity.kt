@@ -60,6 +60,26 @@ class MainActivity : Activity() {
     private lateinit var rootView: LinearLayout
     private var fullMode = false
     private var isFull = false
+
+    // Paginas: 0 Biblioteca, 1 Reproductor, 2 Ajustes
+    private var page = 0
+    private var resumeAt = 0
+    private var search = ""
+    private var searchOpen = false
+    private val allEntries = mutableListOf<Pair<String, Uri>>()
+    private var queue = listOf<Pair<String, Uri>>()
+    private val durations = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private lateinit var header: LinearLayout
+    private lateinit var searchBox: EditText
+    private lateinit var topTabs: LinearLayout
+    private lateinit var holder: FrameLayout
+    private lateinit var settingsPage: ScrollView
+    private lateinit var miniBar: LinearLayout
+    private lateinit var miniCover: ImageView
+    private lateinit var miniTitle: TextView
+    private lateinit var miniPlay: Button
+    private lateinit var bottomNav: LinearLayout
+    private val navButtons = mutableListOf<Button>()
     private val fullHidden = mutableListOf<View>()
     private lateinit var backRow: LinearLayout
     private lateinit var controlsRow: LinearLayout
@@ -147,17 +167,41 @@ class MainActivity : Activity() {
         rootView = root
         setContentView(root)
 
-        // Logo y titulo
-        val header = LinearLayout(this).apply { gravity = Gravity.CENTER }
-        header.addView(ImageView(this).apply { setImageResource(R.mipmap.ic_launcher) },
-            LinearLayout.LayoutParams(dp(52), dp(52)).apply { rightMargin = dp(10) })
-        header.addView(label("TecnoPC Media", 24f).apply { setTypeface(null, Typeface.BOLD) })
+        // Cabecera: menu, nombre y lupa
+        header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        flat(header, "☰", 24f, dp(48)) { showPage(2) }
+        header.addView(label("TecnoPC Media", 22f).apply {
+            setTypeface(null, Typeface.BOLD_ITALIC)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        flat(header, "🔍", 20f, dp(48)) { toggleSearch() }
         root.addView(header)
+
+        searchBox = EditText(this).apply {
+            hint = "Buscar..."
+            isSingleLine = true
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            visibility = View.GONE
+        }
+        searchBox.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(t: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(t: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(t: android.text.Editable?) {
+                search = t?.toString() ?: ""
+                filterEntries()
+            }
+        })
+        root.addView(searchBox)
+
+        topTabs = LinearLayout(this)
+        root.addView(topTabs)
+        musicTab = button(topTabs, "♫  Música") { chooseSource(false) }
+        videoTab = button(topTabs, "🎬  Vídeos") { chooseSource(true) }
 
         // Boton Atras: solo se ve mientras hay algo abierto
         backRow = LinearLayout(this)
         root.addView(backRow)
-        back = button(backRow, "⬅ Atrás") { closeScreen() }
+        back = button(backRow, "⬅ Atrás") { showPage(0) }
         back.visibility = View.GONE
         fullButton = button(backRow, "⛶ Completa") { toggleFull() }
         rotateButton = button(backRow, "🔄 Girar") { rotate() }
@@ -169,8 +213,12 @@ class MainActivity : Activity() {
         video = VideoView(this)
         screen.addView(video, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         video.setOnPreparedListener {
-            video.start()
-            showPlaying(true)
+            if (resumeAt > 0) video.seekTo(resumeAt)
+            resumeAt = 0
+            if (page == 1) {
+                video.start()
+                showPlaying(true)
+            }
         }
         video.setOnCompletionListener { move(1) }
         video.setOnErrorListener { _, _, _ ->
@@ -188,13 +236,10 @@ class MainActivity : Activity() {
             divider = null
             cacheColorHint = Color.TRANSPARENT
             adapter = MediaAdapter()
-            setOnItemClickListener { _, _, position, _ ->
-                index = position
-                start(entries[position], showingVideos)
-            }
+            setOnItemClickListener { _, _, position, _ -> playAt(position) }
         }
         empty = label("No hay archivos para mostrar.\nElige otra carpeta o revisa los permisos.", 15f)
-        val holder = FrameLayout(this)
+        holder = FrameLayout(this)
         holder.addView(list, FrameLayout.LayoutParams(-1, -1))
         holder.addView(empty, FrameLayout.LayoutParams(-1, -2))
         list.emptyView = empty
@@ -211,7 +256,6 @@ class MainActivity : Activity() {
         time = label("00:00 / 00:00", 12f)
         seekRow.addView(seek, LinearLayout.LayoutParams(0, dp(36), 1f))
         seekRow.addView(time)
-        seekRow.visibility = View.GONE
         root.addView(seekRow)
         seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {}
@@ -227,25 +271,56 @@ class MainActivity : Activity() {
             }
         })
 
-        val controls = LinearLayout(this)
-        controlsRow = controls
-        root.addView(controls)
-        button(controls, "⏮ Anterior") { move(-1) }
-        play = button(controls, "▶ Play") { togglePlay() }
-        button(controls, "Siguiente ⏭") { move(1) }
+        controlsRow = LinearLayout(this)
+        root.addView(controlsRow)
+        button(controlsRow, "⏮ Anterior") { move(-1) }
+        play = button(controlsRow, "▶ Play") { togglePlay() }
+        button(controlsRow, "Siguiente ⏭") { move(1) }
 
-        val extra = LinearLayout(this)
-        root.addView(extra)
-        button(extra, "📂 Abrir archivo") { openFile() }
-        button(extra, "↻ Actualizar") { checkUpdate(true) }
+        // Pagina de ajustes
+        val options = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        wide(options, "📁 Carpeta de música") { showPage(0); chooseSource(false) }
+        wide(options, "📁 Carpeta de vídeos") { showPage(0); chooseSource(true) }
+        wide(options, "📂 Abrir archivo") { openFile() }
+        wide(options, "↻ Actualizar") { checkUpdate(true) }
+        @Suppress("DEPRECATION")
+        val version = packageManager.getPackageInfo(packageName, 0).versionName
+        options.addView(label("Versión $version", 13f).apply { setPadding(0, dp(16), 0, 0) })
+        settingsPage = ScrollView(this)
+        settingsPage.addView(options)
+        root.addView(settingsPage, LinearLayout.LayoutParams(-1, 0, 1f))
 
-        // Pestanas en la parte de abajo
-        val tabs = LinearLayout(this)
-        root.addView(tabs)
-        musicTab = button(tabs, "♫ Música") { chooseSource(false) }
-        videoTab = button(tabs, "🎬 Vídeos") { chooseSource(true) }
+        // Mini reproductor
+        miniBar = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            background = card(Color.rgb(20, 32, 24))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setOnClickListener { showPage(1) }
+        }
+        miniCover = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+        miniBar.addView(miniCover, LinearLayout.LayoutParams(dp(46), dp(46)).apply { rightMargin = dp(10) })
+        miniTitle = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            maxLines = 2
+        }
+        miniBar.addView(miniTitle, LinearLayout.LayoutParams(0, -2, 1f))
+        flat(miniBar, "⏭", 22f, dp(48)) { move(1) }
+        miniPlay = flat(miniBar, "▶", 22f, dp(48)) {
+            if (currentIsVideo) showPage(1) else togglePlay()
+        }
+        root.addView(miniBar)
 
-        fullHidden.addAll(listOf(header, holder, title, extra, tabs))
+        // Menu inferior
+        bottomNav = LinearLayout(this)
+        listOf("⌂\nBiblioteca", "▶\nReproductor", "⚙\nAjustes").forEachIndexed { number, text ->
+            val b = flat(bottomNav, text, 12f, 0) { showPage(number) }
+            b.layoutParams = LinearLayout.LayoutParams(0, dp(56), 1f)
+            navButtons.add(b)
+        }
+        root.addView(bottomNav)
+
+        fullHidden.addAll(listOf(header, topTabs, title, bottomNav))
         // Con el celular de lado, un toque muestra u oculta los botones
         screen.setOnClickListener {
             controlsShown = !controlsShown
@@ -273,6 +348,7 @@ class MainActivity : Activity() {
 
         load(false)
         requestMedia()
+        showPage(0)
 
         val filter = IntentFilter(installAction)
         if (Build.VERSION.SDK_INT >= 33) {
@@ -282,6 +358,73 @@ class MainActivity : Activity() {
         }
         // Al abrir la app avisa solo si hay una version nueva
         checkUpdate(false)
+    }
+
+    private fun card(color: Int) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(14).toFloat()
+    }
+
+    // Boton sin borde (iconos y menu inferior)
+    private fun flat(parent: LinearLayout, s: String, size: Float, width: Int, action: () -> Unit): Button {
+        val b = Button(this).apply {
+            text = s
+            textSize = size
+            isAllCaps = false
+            setTextColor(green)
+            background = null
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(0, 0, 0, 0)
+            setOnClickListener { action() }
+        }
+        parent.addView(b, LinearLayout.LayoutParams(width, dp(52)))
+        return b
+    }
+
+    private fun wide(parent: LinearLayout, s: String, action: () -> Unit) {
+        val row = LinearLayout(this)
+        button(row, s, action)
+        parent.addView(row)
+    }
+
+    private fun clean(name: String) = name.substringBeforeLast('.')
+
+    private fun showPage(number: Int) {
+        if (number != 1 && page == 1 && current != null && currentIsVideo) {
+            // Al salir del reproductor el video queda en pausa
+            resumeAt = video.currentPosition
+            video.pause()
+            showPlaying(false)
+        }
+        page = number
+        fullMode = false
+        fullButtonOn = false
+        requestedOrientation = if (number == 1 && current != null && currentIsVideo)
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR
+        else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        applyLayout()
+    }
+
+    private fun toggleSearch() {
+        showPage(0)
+        searchOpen = !searchOpen
+        if (!searchOpen) searchBox.setText("")
+        applyLayout()
+        if (searchOpen) searchBox.requestFocus()
+    }
+
+    private fun filterEntries() {
+        entries.clear()
+        entries.addAll(allEntries.filter { it.first.contains(search, ignoreCase = true) })
+        (list.adapter as BaseAdapter).notifyDataSetChanged()
+        index = queue.indexOfFirst { it.second == current?.second }
+    }
+
+    private fun playAt(position: Int) {
+        queue = entries.toList()
+        index = position
+        start(queue[position], showingVideos)
     }
 
     private fun buildNumber(version: String) = version.substringAfterLast('.').toIntOrNull() ?: 0
@@ -447,8 +590,8 @@ class MainActivity : Activity() {
         showingVideos = videos
         musicTab.background = box(if (videos) dark else Color.rgb(25, 95, 40))
         videoTab.background = box(if (videos) Color.rgb(25, 95, 40) else dark)
+        allEntries.clear()
         entries.clear()
-        index = -1
         loadNumber++
         (list.adapter as BaseAdapter).notifyDataSetChanged()
 
@@ -484,10 +627,9 @@ class MainActivity : Activity() {
 
     private fun showEntries(found: List<Pair<String, Uri>>, number: Int) {
         if (number != loadNumber || isDestroyed) return
-        entries.clear()
-        entries.addAll(found)
-        (list.adapter as BaseAdapter).notifyDataSetChanged()
-        index = entries.indexOfFirst { it.second == current?.second }
+        allEntries.clear()
+        allEntries.addAll(found)
+        filterEntries()
     }
 
     private fun prefs() = getSharedPreferences("tecnopc", Context.MODE_PRIVATE)
@@ -547,15 +689,12 @@ class MainActivity : Activity() {
         player.stop()
         video.stopPlayback()
         current = null
+        resumeAt = 0
         screen.visibility = View.GONE
         back.visibility = View.GONE
         title.text = "Selecciona una canción o vídeo"
-        seekRow.visibility = View.GONE
         showPlaying(false)
-        fullButtonOn = false
-        fullMode = false
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        applyLayout()
+        showPage(0)
     }
 
     private fun sideways() = resources.configuration.orientation ==
@@ -586,20 +725,35 @@ class MainActivity : Activity() {
 
     private fun applyLayout() {
         val isVideo = current != null && currentIsVideo
-        val full = isVideo && (fullMode || sideways())
+        val full = isVideo && page == 1 && (fullMode || sideways())
         isFull = full
-        fullButton.visibility = if (isVideo) View.VISIBLE else View.GONE
-        rotateButton.visibility = if (isVideo) View.VISIBLE else View.GONE
+        fun show(v: View, yes: Boolean) { v.visibility = if (yes) View.VISIBLE else View.GONE }
+        val buttons = page == 1 && (!full || controlsShown)
+
+        fullHidden.forEach { show(it, !full) }
+        show(header, !full)
+        show(searchBox, page == 0 && searchOpen)
+        show(topTabs, page == 0)
+        show(holder, page == 0)
+        show(settingsPage, page == 2)
+        show(title, page == 1 && !full)
+        show(screen, page == 1 && current != null)
+        show(backRow, buttons)
+        show(back, current != null)
+        show(controlsRow, buttons)
+        show(seekRow, buttons && current != null)
+        show(fullButton, isVideo)
+        show(rotateButton, isVideo)
+        show(miniBar, page != 1 && current != null)
         fullButton.text = if (full) "✖ Salir" else "⛶ Completa"
         screen.setBackgroundColor(if (isVideo) Color.BLACK else Color.TRANSPARENT)
+        // En el reproductor el video o la caratula usan todo el espacio libre
+        screen.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
         if (full) rootView.setPadding(0, 0, 0, 0) else rootView.requestApplyInsets()
-        fullHidden.forEach { it.visibility = if (full) View.GONE else View.VISIBLE }
-        val buttons = !full || controlsShown
-        backRow.visibility = if (buttons) View.VISIBLE else View.GONE
-        controlsRow.visibility = if (buttons) View.VISIBLE else View.GONE
-        seekRow.visibility = if (current != null && buttons) View.VISIBLE else View.GONE
-        screen.layoutParams = if (full) LinearLayout.LayoutParams(-1, 0, 1f)
-        else LinearLayout.LayoutParams(-1, dp(230))
+
+        navButtons.forEachIndexed { number, b ->
+            b.setTextColor(if (number == page) green else Color.LTGRAY)
+        }
         @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility = if (full)
             View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
@@ -658,12 +812,14 @@ class MainActivity : Activity() {
     }
 
     private fun deleted() {
+        queue = queue.filter { it.second != toDelete }
         toast("Archivo borrado")
         load(showingVideos)
     }
 
     private fun showPlaying(playing: Boolean) {
         play.text = if (playing) "Ⅱ Pausa" else "▶ Play"
+        miniPlay.text = if (playing) "Ⅱ" else "▶"
         wave.moving = playing && !currentIsVideo
         wave.invalidate()
         if (playing) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -687,7 +843,8 @@ class MainActivity : Activity() {
     // El boton atras del telefono tambien vuelve a la lista
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (screen.visibility == View.VISIBLE) closeScreen()
+        if (isFull) toggleFull()
+        else if (page != 0) showPage(0)
         else @Suppress("DEPRECATION") super.onBackPressed()
     }
 
@@ -698,22 +855,62 @@ class MainActivity : Activity() {
         override fun getItemId(position: Int) = position.toLong()
 
         override fun getView(position: Int, old: View?, parent: ViewGroup): View {
-            val row = old as? LinearLayout ?: LinearLayout(this@MainActivity).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(4), dp(6), dp(4), dp(6))
-                addView(ImageView(context).apply {
+            val outer = old as? FrameLayout ?: FrameLayout(this@MainActivity).apply {
+                setPadding(0, dp(4), 0, dp(4))
+                val row = LinearLayout(context).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = card(Color.argb(225, 18, 24, 21))
+                    setPadding(dp(8), dp(8), 0, dp(8))
+                }
+                row.addView(ImageView(context).apply {
                     scaleType = ImageView.ScaleType.CENTER_CROP
-                }, LinearLayout.LayoutParams(dp(84), dp(60)).apply { rightMargin = dp(12) })
-                addView(TextView(context).apply {
+                }, LinearLayout.LayoutParams(dp(58), dp(58)).apply { rightMargin = dp(12) })
+                val texts = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+                texts.addView(TextView(context).apply {
                     setTextColor(Color.WHITE)
                     textSize = 15f
+                    setTypeface(null, Typeface.BOLD)
                     maxLines = 2
-                }, LinearLayout.LayoutParams(0, -2, 1f))
+                })
+                texts.addView(TextView(context).apply {
+                    setTextColor(Color.LTGRAY)
+                    textSize = 12f
+                })
+                row.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
+                row.addView(TextView(context).apply {
+                    text = "⋮"
+                    textSize = 24f
+                    setTextColor(Color.WHITE)
+                    gravity = Gravity.CENTER
+                }, LinearLayout.LayoutParams(dp(42), dp(58)))
+                addView(row)
             }
+            val row = outer.getChildAt(0) as LinearLayout
+            val texts = row.getChildAt(1) as LinearLayout
             val item = entries[position]
-            (row.getChildAt(1) as TextView).text = item.first
+            (texts.getChildAt(0) as TextView).text = clean(item.first)
+            (texts.getChildAt(1) as TextView).text =
+                durations[item.second.toString()] ?: "TecnoPC"
+            row.getChildAt(2).apply {
+                isFocusable = false
+                setOnClickListener { v -> showMenu(v, position) }
+            }
             showCover(row.getChildAt(0) as ImageView, item.second)
-            return row
+            return outer
+        }
+    }
+
+    private fun showMenu(anchor: View, position: Int) {
+        val item = entries.getOrNull(position) ?: return
+        PopupMenu(this, anchor).apply {
+            menu.add("Reproducir")
+            menu.add("Borrar")
+            setOnMenuItemClickListener { choice ->
+                if (choice.title == "Borrar") askDelete(item)
+                else entries.indexOf(item).let { if (it >= 0) playAt(it) }
+                true
+            }
+            show()
         }
     }
 
@@ -734,6 +931,7 @@ class MainActivity : Activity() {
                 loading.remove(key)
                 if (bitmap == null) {
                     noCover.add(key)
+                    (list.adapter as BaseAdapter).notifyDataSetChanged()
                 } else {
                     covers.put(key, bitmap)
                     (list.adapter as BaseAdapter).notifyDataSetChanged()
@@ -746,6 +944,8 @@ class MainActivity : Activity() {
         val reader = MediaMetadataRetriever()
         try {
             reader.setDataSource(this, uri)
+            reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()?.let { durations[uri.toString()] = clock(it) }
             val picture = reader.embeddedPicture
             val full = if (picture != null) BitmapFactory.decodeByteArray(picture, 0, picture.size)
             else if (reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) != null)
@@ -780,24 +980,26 @@ class MainActivity : Activity() {
 
             current = item
             currentIsVideo = isVideo
-            title.text = item.first
-            screen.visibility = View.VISIBLE
-            back.visibility = View.VISIBLE
-            seekRow.visibility = View.VISIBLE
+            resumeAt = 0
+            title.text = clean(item.first)
+            miniTitle.text = clean(item.first)
+            showMiniCover(item.second)
             seek.progress = 0
             time.text = "00:00 / 00:00"
             video.visibility = if (isVideo) View.VISIBLE else View.GONE
             art.visibility = if (isVideo) View.GONE else View.VISIBLE
             wave.visibility = if (isVideo) View.GONE else View.VISIBLE
             showPlaying(false)
-            if (!isVideo) {
-                fullButtonOn = false
-                fullMode = false
-            }
+            // El video abre el reproductor; la musica sigue en la lista
+            if (isVideo && page != 1) showPage(1)
             requestedOrientation = when {
                 !isVideo -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                 fullButtonOn -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR
+            }
+            if (!isVideo) {
+                fullButtonOn = false
+                fullMode = false
             }
             applyLayout()
 
@@ -814,6 +1016,15 @@ class MainActivity : Activity() {
             }
         } catch (e: Exception) {
             toast("No se pudo abrir el archivo")
+        }
+    }
+
+    private fun showMiniCover(uri: Uri) {
+        miniCover.tag = uri.toString()
+        miniCover.setImageResource(R.mipmap.ic_launcher)
+        thread {
+            val bitmap = readCover(uri, 128) ?: return@thread
+            runOnUiThread { if (miniCover.tag == uri.toString()) miniCover.setImageBitmap(bitmap) }
         }
     }
 
@@ -844,9 +1055,13 @@ class MainActivity : Activity() {
     }
 
     private fun move(delta: Int) {
-        if (entries.isEmpty()) return
-        index = if (index < 0) 0 else (index + delta + entries.size) % entries.size
-        start(entries[index], showingVideos)
+        if (queue.isEmpty()) {
+            if (entries.isNotEmpty()) playAt(0)
+            return
+        }
+        index = if (index < 0) 0 else (index + delta + queue.size) % queue.size
+        val videos = if (current != null) currentIsVideo else showingVideos
+        start(queue[index], videos)
     }
 
     private fun openFile() {
@@ -880,8 +1095,12 @@ class MainActivity : Activity() {
             if (c.moveToFirst()) name = c.getString(0) ?: name
         }
         index = -1
+        queue = emptyList()
         val isAudio = contentResolver.getType(uri)?.startsWith("audio") == true
-        video.post { start(name to uri, !isAudio) }
+        rootView.post {
+            start(name to uri, !isAudio)
+            showPage(1)
+        }
     }
 
     override fun onStart() {
@@ -893,6 +1112,7 @@ class MainActivity : Activity() {
     override fun onStop() {
         handler.removeCallbacks(tick)
         if (currentIsVideo && video.isPlaying) {
+            resumeAt = video.currentPosition
             video.pause()
             showPlaying(false)
         }
